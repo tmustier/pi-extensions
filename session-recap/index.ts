@@ -51,6 +51,7 @@ const POST_TURN_DEBOUNCE_MS = 3000;
 const NEEDS_EXPLICIT_REASONING_OFF = new Set(["openai-codex-responses"]);
 
 const RECENT_MESSAGE_WINDOW = 30;
+const SUMMARY_MESSAGE_WINDOW = 6;
 const MIN_ASSISTANT_WORDS = 30;
 const INITIAL_TASK_EDGE_CHARS = 4000;
 const TOOL_RESULT_EDGE_CHARS = 2000;
@@ -90,10 +91,24 @@ export function buildRecapContext(
 	branchEntries: SessionEntry[],
 ): RecapContext {
 	let summary: string | undefined;
+	// Messages projected after the active summary. It carries the framing only while the
+	// conversation has not moved on: past this many messages the recent window speaks for
+	// itself, and a summary drawn at compaction time describes a task the user may have
+	// long finished.
+	let messagesAfterSummary = 0;
 	for (const { sourceEntry, messages } of entries) {
-		if (sourceEntry.type !== "compaction" && sourceEntry.type !== "branch_summary") continue;
-		if (messages.length > 0) summary = sourceEntry.summary.trim() || summary;
+		if (sourceEntry.type === "compaction" || sourceEntry.type === "branch_summary") {
+			if (messages.length > 0) {
+				summary = sourceEntry.summary.trim() || summary;
+				messagesAfterSummary = 0;
+			}
+			continue;
+		}
+		messagesAfterSummary += messages.filter(
+			(message) => message.role === "user" || message.role === "assistant",
+		).length;
 	}
+	if (summary && messagesAfterSummary >= SUMMARY_MESSAGE_WINDOW) summary = undefined;
 	const initialTask = findInitialTask(branchEntries);
 
 	// Pi stores its system prompt and tools as `system` messages. Leave them out: the recap

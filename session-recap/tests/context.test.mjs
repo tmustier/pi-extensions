@@ -149,6 +149,29 @@ test("recap context leaves out the session's system prompt and tools", () => {
 	assert.doesNotMatch(JSON.stringify(context), /expert coding assistant|Project rules|Additional instructions|Read a file/);
 });
 
+test("recap context drops a compaction summary once the conversation has moved on", () => {
+	const entries = [
+		{ ...initialEntry, id: "initial" },
+		{
+			type: "compaction",
+			id: "compaction",
+			summary: "Stale compaction summary about the previous task",
+			firstKeptEntryId: "initial",
+			tokensBefore: 900,
+		},
+	];
+	for (let i = 0; i < 3; i++) {
+		entries.push({ type: "message", message: { role: "user", content: `Later request ${i}` } });
+		entries.push({
+			type: "message",
+			message: { role: "assistant", content: [{ type: "text", text: `Later answer ${i}` }] },
+		});
+	}
+
+	const context = recap(entries);
+	assert.doesNotMatch(context.broaderContext ?? "", /Session summary/);
+});
+
 test("recap context does not repeat a recent initial request", () => {
 	const context = recap([initialEntry]);
 	assert.equal(context.broaderContext, undefined);
