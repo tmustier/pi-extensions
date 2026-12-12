@@ -7,6 +7,7 @@
 - Optional independent `rememberView` and `rememberPeriod` settings restore the last selected dashboard view and/or time period. Runtime selections are persisted in a separate extension-owned state file rather than modifying `settings.json`.
 
 ### Fixed
+- Count Pi usage entries. Pi records some model usage as separate `usage` session entries rather than on an assistant message: cache warming (Pi 1.6+) and extensions that call Pi 1.8's `pi.appendUsage()`, such as subagent tools. `/usage` now includes them in cost and token totals under the provider/model the entry names, without counting them as messages; identical copies in forked sessions are counted once. The cost-structure insight now describes this share as usage recorded outside assistant messages. The usage cache is rebuilt once.
 - Graphs, tables, and insights now expand to the full available terminal width instead of stopping at fixed content caps, while remaining safely bounded in very narrow terminals.
 
 ## [0.10.2] - 2026-11-03
