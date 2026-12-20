@@ -286,7 +286,7 @@ export function showRecap(ctx: ExtensionContext, recap: string) {
 	const theme = ctx.ui.theme;
 	const header = theme.fg("accent", theme.bold("✦ recap"));
 	const body = theme.fg("dim", recap);
-	let tui!: TUI;
+	let tui: TUI | undefined;
 	ctx.ui.setWidget(
 		RECAP_KEY,
 		(candidate) => {
@@ -297,8 +297,9 @@ export function showRecap(ctx: ExtensionContext, recap: string) {
 	);
 
 	// Pi mounts the scrollable document as its first TUI child.
-	const document = tui.children[0];
-	if (tui.mode !== "fullscreen" || !(document instanceof Container)) {
+	// RPC can expose a UI without invoking the component factory.
+	const document = tui?.children[0];
+	if (tui?.mode !== "fullscreen" || !(document instanceof Container)) {
 		ctx.ui.setWidget(RECAP_KEY, [header, body], { placement: "aboveEditor" });
 		return;
 	}
@@ -307,7 +308,7 @@ export function showRecap(ctx: ExtensionContext, recap: string) {
 	content.addChild(new Text(header, 1, 0));
 	content.addChild(new Text(body, 1, 0));
 	const transcriptRecap: Component = {
-		render: (width) => (tui.mode === "fullscreen" ? content.render(width) : []),
+		render: (width) => (tui?.mode === "fullscreen" ? content.render(width) : []),
 		invalidate: () => content.invalidate(),
 	};
 	document.addChild(transcriptRecap);
@@ -623,7 +624,11 @@ export default function (pi: ExtensionAPI) {
 		if (event.reason === "startup" || event.reason === "resume" || event.reason === "fork") {
 			setTimeout(() => {
 				// `pi -c "<prompt>"` starts work at once; the recap would be stale on arrival.
-				if (!agentActive) void generateAndShow(ctx, "resume");
+				if (agentActive) return;
+				void generateAndShow(ctx, "resume").catch((err) => {
+					const message = err instanceof Error ? err.message : String(err);
+					ctx.ui.notify(`session-recap: ${message}`, "error");
+				});
 			}, 300);
 		}
 	});
