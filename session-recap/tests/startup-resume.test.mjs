@@ -221,6 +221,37 @@ test("a recap drawn while the agent runs is shown but not saved", async () => {
 	pi.emit("session_shutdown", { type: "session_shutdown" }, ctx);
 });
 
+test("RPC resumes a cached recap without mounting a terminal component", async () => {
+	const pi = makePi();
+	sessionRecap(pi);
+	const { ctx, widgets } = makeCtx([...history, savedRecap("Saved recap.")]);
+	ctx.ui.setWidget = (_key, content) => {
+		if (Array.isArray(content)) widgets.push(content);
+	};
+
+	pi.emit("session_start", { type: "session_start", reason: "startup" }, ctx);
+	await settle();
+
+	assert.deepEqual(widgets, [["✦ recap", "Saved recap."]]);
+	assert.deepEqual(pi.saved, []);
+	pi.emit("session_shutdown", { type: "session_shutdown" }, ctx);
+});
+
+test("a failed cached widget reports the error without rejecting the resume timer", async () => {
+	const pi = makePi();
+	sessionRecap(pi);
+	const { ctx } = makeCtx([...history, savedRecap("Saved recap.")]);
+	const errors = [];
+	ctx.ui.setWidget = () => { throw new Error("Widget unavailable"); };
+	ctx.ui.notify = (message, level) => errors.push([message, level]);
+
+	pi.emit("session_start", { type: "session_start", reason: "startup" }, ctx);
+	await settle();
+
+	assert.deepEqual(errors, [["session-recap: Widget unavailable", "error"]]);
+	pi.emit("session_shutdown", { type: "session_shutdown" }, ctx);
+});
+
 for (const reason of ["startup", "resume", "fork"]) {
 	test(`${reason} shows the latest current recap without a model call`, async () => {
 		requests = 0;
