@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## [0.11.0] - 2026-12-21
 
 ### Added
 - Optional `commandName` setting overrides the registered `/usage` slash command, avoiding collisions with commands from other extensions. Changing it requires `/reload`; invalid values fall back to `usage`.
@@ -8,6 +8,9 @@
 
 ### Fixed
 - Graphs, tables, and insights now expand to the full available terminal width instead of stopping at fixed content caps, while remaining safely bounded in very narrow terminals.
+
+### Changed
+- Releases publish from GitHub Actions through npm trusted publishing, with provenance.
 
 ## [0.10.2] - 2026-11-03
 

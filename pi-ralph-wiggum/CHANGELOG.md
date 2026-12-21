@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.2.6] - 2026-12-21
+
+### Changed
+- Ship `UPDATE_NOTES.md` and declare it as `pi.changelogPath`, so Pi 1.5 and later can show this package's startup notes.
+- Releases publish from GitHub Actions through npm trusted publishing, with provenance.
+
 ## [0.2.5] - 2026-11-03
 
 ### Fixed

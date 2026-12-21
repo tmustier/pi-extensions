@@ -1,5 +1,9 @@
 # Update notes
 
+## [0.2.5]
+
+- `/readfiles` now shows hidden files and directories.
+
 ## [0.2.4]
 
 - Opening `/readfiles` and refreshing git information no longer freeze Pi.

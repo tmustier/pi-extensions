@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.78] - 2026-12-21
+
+### Changed
+- Include usage 0.11.0: optional settings rename the `/usage` command and remember the last dashboard view and period, and the dashboard uses the full terminal width.
+- Include files-widget 0.2.5, which shows hidden files and directories in `/readfiles`.
+- `package.json` names the repository.
+- Releases publish from GitHub Actions through npm trusted publishing, with provenance.
+
 ## [0.1.77] - 2026-11-03
 
 - Use separate startup notes for Pi 1.5. Bundle notices now cover only changes

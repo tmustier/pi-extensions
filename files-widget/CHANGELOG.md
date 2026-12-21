@@ -2,6 +2,14 @@
 
 All notable changes to this extension will be documented in this file.
 
+## [0.2.5] - 2026-12-21
+
+### Fixed
+- `/readfiles` shows hidden files and directories, such as `.github` and `.env.example`; only the ignored names stay hidden ([#147](https://github.com/tmustier/pi-extensions/pull/147)).
+
+### Changed
+- Releases publish from GitHub Actions through npm trusted publishing, with provenance.
+
 ## [0.2.4] - 2026-11-03
 
 ### Changed

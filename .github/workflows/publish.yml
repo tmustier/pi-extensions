@@ -1,0 +1,83 @@
+name: Publish
+
+# Publishes one package per tag to npm through trusted publishing (OIDC): no npm token is stored
+# anywhere. npm accepts this workflow file, from this repository, in the `npm` environment, only.
+# Release: merge the version bump to main, then push `<directory>/v<version>` from that commit,
+# for example `usage-extension/v0.10.3`. `pi-extensions/v<version>` publishes the root bundle.
+# The weather bridge's platform packages publish from weather-native-bridge.yml instead.
+on:
+  push:
+    tags:
+      - "*/v*.*.*"
+      - "!weather-bridge/v*"
+
+permissions: {}
+
+concurrency:
+  group: publish-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      directory: ${{ steps.resolve.outputs.directory }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.24.0
+          package-manager-cache: false # no shared cache in a release workflow
+      - name: Resolve the package and check the tag
+        id: resolve
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if ! [[ "$TAG" =~ ^([a-z0-9-]+)/v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+            echo "::error::Unexpected tag $TAG"; exit 1
+          fi
+          prefix="${BASH_REMATCH[1]}"; version="${BASH_REMATCH[2]}"
+          if [ "$prefix" = "pi-extensions" ]; then directory=.; else directory="$prefix"; fi
+          if [ ! -f "$directory/package.json" ]; then
+            echo "::error::No package for $TAG ($directory/package.json)"; exit 1
+          fi
+          name="$(node -p "require('./$directory/package.json').name")"
+          actual="$(node -p "require('./$directory/package.json').version")"
+          if [ "$actual" != "$version" ]; then
+            echo "::error::$TAG does not match $directory/package.json version $actual"; exit 1
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$TAG is not on main"; exit 1
+          fi
+          if npm view "$name@$version" version >/dev/null 2>&1; then
+            echo "::error::$name@$version is already published"; exit 1
+          fi
+          echo "directory=$directory" >> "$GITHUB_OUTPUT"
+      # No lockfile in this repository; the publish job below installs nothing.
+      - run: npm install --ignore-scripts --no-audit --no-fund
+      - run: npm run check # typecheck and tests
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write # OIDC for npm trusted publishing and provenance
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.24.0
+          package-manager-cache: false # no shared cache in a release workflow
+      - name: Publish
+        env:
+          DIRECTORY: ${{ needs.verify.outputs.directory }}
+        run: npm publish "./$DIRECTORY" --access public --ignore-scripts

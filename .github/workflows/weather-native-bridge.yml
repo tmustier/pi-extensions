@@ -1,18 +1,61 @@
 name: weather-native-bridge
 
+# Builds the weather bridge for each platform and publishes the four platform packages through
+# npm trusted publishing (OIDC): no npm token is stored anywhere. Release: bump the version in
+# weather/native/weathr-bridge/npm/*/package.json, merge to main, then push
+# `weather-bridge/v<version>` from that commit.
 on:
-  workflow_dispatch:
+  push:
+    tags:
+      - "weather-bridge/v*.*.*"
 
-permissions:
-  contents: read
-  id-token: write
+permissions: {}
+
+concurrency:
+  group: publish-${{ github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.24.0
+          package-manager-cache: false # no shared cache in a release workflow
+      - name: Tag matches every platform package and is on main
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#weather-bridge/v}"
+          for pkg in weather/native/weathr-bridge/npm/*/package.json; do
+            actual="$(node -p "require('./$pkg').version")"
+            if [ "$actual" != "$version" ]; then
+              echo "::error::$TAG does not match $pkg version $actual"; exit 1
+            fi
+            name="$(node -p "require('./$pkg').name")"
+            if npm view "$name@$version" version >/dev/null 2>&1; then
+              echo "::error::$name@$version is already published"; exit 1
+            fi
+          done
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$TAG is not on main"; exit 1
+          fi
+
   build-prebuilt:
     name: build (${{ matrix.target }})
+    needs: verify
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         include:
           - runner: macos-14
@@ -25,16 +68,20 @@ jobs:
             target: x86_64-pc-windows-msvc
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "24.24.0"
+          node-version: 24.24.0
+          package-manager-cache: false # no shared cache in a release workflow
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
 
       - name: Install bridge dependencies
@@ -46,28 +93,33 @@ jobs:
         run: npx napi build --platform --release --dts native.d.ts --target ${{ matrix.target }}
 
       - name: Upload binary artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bindings-${{ matrix.target }}
           path: weather/native/weathr-bridge/pi_weather_bridge.*.node
           if-no-files-found: error
 
-  publish-platform-packages:
-    name: publish prebuilt packages
+  # Assemble the package folders without publish credentials: this job installs build tooling.
+  prepare-packages:
+    name: prepare platform packages
     runs-on: ubuntu-latest
     needs: build-prebuilt
+    permissions:
+      contents: read
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "24.24.0"
-          registry-url: https://registry.npmjs.org
+          node-version: 24.24.0
+          package-manager-cache: false # no shared cache in a release workflow
 
       - name: Download artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: weather/native/weathr-bridge/artifacts
 
@@ -79,8 +131,44 @@ jobs:
         working-directory: weather
         run: npm run native:sync-artifacts
 
+      - name: Check every platform has its binary
+        working-directory: weather/native/weathr-bridge
+        run: |
+          for pkg in npm/*; do
+            ls "$pkg"/*.node >/dev/null 2>&1 || { echo "::error::$pkg has no binary"; exit 1; }
+          done
+
+      - name: Upload package folders
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: platform-packages
+          path: weather/native/weathr-bridge/npm
+          if-no-files-found: error
+
+  publish-platform-packages:
+    name: publish prebuilt packages
+    runs-on: ubuntu-latest
+    needs: prepare-packages
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write # OIDC for npm trusted publishing and provenance
+
+    steps:
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.24.0
+          package-manager-cache: false # no shared cache in a release workflow
+
+      - name: Download package folders
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform-packages
+          path: npm
+
       - name: Publish platform packages
-        working-directory: weather
-        run: npm run native:publish-packages
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          for pkg in npm/*; do
+            npm publish "./$pkg" --access public --ignore-scripts
+          done

@@ -1,6 +1,10 @@
 {
   "name": "pi-extensions",
-  "version": "0.1.77",
+  "version": "0.1.78",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tmustier/pi-extensions.git"
+  },
   "license": "MIT",
   "private": false,
   "keywords": [
