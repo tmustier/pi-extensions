@@ -283,7 +283,12 @@ function clearRecap(ctx: ExtensionContext) {
 }
 
 export function showRecap(ctx: ExtensionContext, recap: string) {
+	// A host without a terminal (`pi --mode rpc`, e.g. a bridge daemon) reports
+	// hasUI=true but exposes no theme. Without this guard `theme.fg` throws, and
+	// the session_start path calls showRecap from a timer where that throw is
+	// uncaught and ends the whole process.
 	const theme = ctx.ui.theme;
+	if (!theme) return;
 	const header = theme.fg("accent", theme.bold("✦ recap"));
 	const body = theme.fg("dim", recap);
 	let tui!: TUI;
@@ -429,7 +434,7 @@ export default function (pi: ExtensionAPI) {
 		activeController = controller;
 
 		const showStatus = reason === "manual" || reason === "idle";
-		if (showStatus) ctx.ui.setStatus(RECAP_KEY, ctx.ui.theme.fg("dim", "✦ drafting recap…"));
+		if (showStatus && ctx.ui.theme) ctx.ui.setStatus(RECAP_KEY, ctx.ui.theme.fg("dim", "✦ drafting recap…"));
 
 		try {
 			const override = String(pi.getFlag("recap-model") ?? "").trim() || undefined;
