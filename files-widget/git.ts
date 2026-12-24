@@ -86,13 +86,15 @@ export async function getGitDiffStats(cwd: string): Promise<Map<string, DiffStat
     // `diff HEAD` covers staged and unstaged changes together. --relative keeps
     // paths relative to cwd (and scoped to it) so they match the widget's
     // cwd-relative node keys even when cwd is a subdirectory of the repository.
-    const output = await git(cwd, ["diff", "--relative", "--numstat", "HEAD"]);
-    for (const line of output.split("\n")) {
-      const parts = line.split("\t");
-      if (parts.length < 3) continue;
-      const additions = parseInt(parts[0], 10) || 0;
-      const deletions = parseInt(parts[1], 10) || 0;
-      stats.set(parts[2], { additions, deletions });
+    // -z keeps paths unquoted and puts a rename's two paths in their own fields.
+    const output = await git(cwd, ["diff", "--relative", "--numstat", "-z", "HEAD"]);
+    const fields = output.split("\0");
+    for (let i = 0; i < fields.length; i++) {
+      const [added, deleted, ...rest] = fields[i].split("\t");
+      if (deleted === undefined) continue;
+      let filePath = rest.join("\t"); // A path may itself contain tabs.
+      if (!filePath) filePath = fields[(i += 2)]; // Rename: source, then destination.
+      stats.set(filePath, { additions: parseInt(added, 10) || 0, deletions: parseInt(deleted, 10) || 0 });
     }
   } catch {}
   return stats;
