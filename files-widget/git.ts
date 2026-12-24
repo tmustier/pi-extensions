@@ -83,25 +83,16 @@ export async function getGitBranch(cwd: string): Promise<string> {
 export async function getGitDiffStats(cwd: string): Promise<Map<string, DiffStats>> {
   const stats = new Map<string, DiffStats>();
   try {
-    // Unstaged and staged changes. --relative keeps paths relative to cwd (and
-    // scoped to it) so they match the widget's cwd-relative node keys even when
-    // cwd is a subdirectory of the repository.
-    const outputs = await Promise.all([
-      git(cwd, ["diff", "--relative", "--numstat", "HEAD"]),
-      git(cwd, ["diff", "--relative", "--numstat", "--cached"]),
-    ]);
-    for (const output of outputs) {
-      for (const line of output.split("\n")) {
-        const parts = line.split("\t");
-        if (parts.length < 3) continue;
-        const additions = parseInt(parts[0], 10) || 0;
-        const deletions = parseInt(parts[1], 10) || 0;
-        const existing = stats.get(parts[2]);
-        stats.set(parts[2], {
-          additions: (existing?.additions ?? 0) + additions,
-          deletions: (existing?.deletions ?? 0) + deletions,
-        });
-      }
+    // `diff HEAD` covers staged and unstaged changes together. --relative keeps
+    // paths relative to cwd (and scoped to it) so they match the widget's
+    // cwd-relative node keys even when cwd is a subdirectory of the repository.
+    const output = await git(cwd, ["diff", "--relative", "--numstat", "HEAD"]);
+    for (const line of output.split("\n")) {
+      const parts = line.split("\t");
+      if (parts.length < 3) continue;
+      const additions = parseInt(parts[0], 10) || 0;
+      const deletions = parseInt(parts[1], 10) || 0;
+      stats.set(parts[2], { additions, deletions });
     }
   } catch {}
   return stats;

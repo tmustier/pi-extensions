@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { getGitStatus } from "../files-widget/git.ts";
+import { getGitDiffStats, getGitStatus } from "../files-widget/git.ts";
 
 test("git status keeps unusual paths and renames intact", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "files-widget-git-"));
@@ -23,4 +23,30 @@ test("git status keeps unusual paths and renames intact", async (t) => {
     Object.fromEntries(await getGitStatus(root)),
     { "a b.txt": "D", "café.txt": "M", "new name.txt": "R" },
   );
+});
+
+test("git diff stats count staged changes once", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "files-widget-git-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const git = (...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { cwd: root });
+  const write = (name, text) => writeFileSync(join(root, name), text);
+  git("init", "-q");
+
+  // Without a commit there is no HEAD to compare with, so there are no counts.
+  write("staged.txt", "1\n");
+  git("add", ".");
+  assert.deepEqual(Object.fromEntries(await getGitDiffStats(root)), {});
+
+  write("both.txt", "1\n");
+  git("add", ".");
+  git("commit", "-qm", "init");
+  write("staged.txt", "1\n2\n");
+  write("both.txt", "1\n2\n");
+  git("add", ".");
+  write("both.txt", "1\n2\n3\n");
+
+  assert.deepEqual(Object.fromEntries(await getGitDiffStats(root)), {
+    "both.txt": { additions: 2, deletions: 0 },
+    "staged.txt": { additions: 1, deletions: 0 },
+  });
 });
