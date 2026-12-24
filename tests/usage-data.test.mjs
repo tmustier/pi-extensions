@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -133,6 +133,11 @@ function branchSummaryLine({ id = "branch1", ts, ...usageValues }) {
 		summary: "branch summary",
 		usage: usage(usageValues),
 	});
+}
+
+function usageEntryLine({ id = "usage1", ts, kind = "subagent", provider = "openai-codex", model = "gpt-6.3-astra", note, spaced = false, ...usageValues }) {
+	const entry = { type: "usage", id, parentId: null, timestamp: new Date(ts).toISOString(), kind, provider, model, usage: usage(usageValues), ...(note ? { note } : {}) };
+	return spaced ? JSON.stringify(entry).replace('"type":"usage"', '"type": "usage"') : JSON.stringify(entry);
 }
 
 function thinkingLine(level, ts) {
@@ -422,7 +427,7 @@ test("collectUsageData includes tool and summary usage without inflating assista
 	assert.equal(auxiliaryCell.messages, 0);
 	assert.equal(auxiliaryCell.reasoning, 2);
 
-	const overhead = findInsight(data, "today", /usage reported by tools and conversation summaries/);
+	const overhead = findInsight(data, "today", /recorded outside assistant messages/);
 	assert.ok(overhead);
 	assert.equal(overhead.kind, "structure");
 	assert.equal(overhead.stat, "90%");
@@ -629,7 +634,79 @@ test("collectUsageData dedupes copied auxiliary entries by id without collapsing
 	assert.equal(data.today.totals.messages, 0);
 	assert.equal(data.today.totals.sessions, 2);
 	assert.equal(data.today.providers.get("Tools").models.get("summaries").cost, 4);
-	assert.equal(findInsight(data, "today", /usage reported by tools and conversation summaries/).stat, "100%");
+	assert.equal(findInsight(data, "today", /recorded outside assistant messages/).stat, "100%");
+});
+
+test("parseSessionBuffer attributes Pi usage entries to their model without consuming context changes", async () => {
+	const content = [
+		sessionLine("s1", TS_TODAY),
+		compactionLine({ id: "compact-usage", ts: TS_TODAY, cost: 1 }),
+		usageEntryLine({ id: "sub-usage", ts: TS_TODAY + 1000, cost: 2, input: 20, output: 2, cacheRead: 3, cacheWrite: 4, reasoning: 1, note: "forge_subagent global:inspector" }),
+		usageEntryLine({ id: "warm-usage", ts: TS_TODAY + 2000, kind: "cache_warm", provider: "anthropic", model: "claude-fable-5", cost: 3, input: 0, output: 0, cacheRead: 30, spaced: true }),
+		usageEntryLine({ id: "unattributed", ts: TS_TODAY + 3000, provider: "", cost: 4, input: 40, output: 4 }),
+		assistantLine({ ts: TS_TODAY + 4000, cost: 5 }),
+	].join("\n");
+
+	const parsed = await parseSessionBuffer(Buffer.from(content, "utf8"));
+	assert.deepEqual(parsed.messages.map((m) => m.source), ["auxiliary", "auxiliary", "auxiliary", "auxiliary", "assistant"]);
+	assert.deepEqual(parsed.messages.map((m) => m.cost), [1, 2, 3, 4, 5]);
+	assert.deepEqual(parsed.messages.slice(1, 4).map((m) => [m.provider, m.model, m.thinkingLevel, m.sourceId]), [
+		["openai-codex", "gpt-6.3-astra", "", "sub-usage"],
+		["anthropic", "claude-fable-5", "", "warm-usage"],
+		["Tools", "summaries", "Tools/summaries", "unattributed"],
+	]);
+	assert.equal(parsed.messages[1].reasoning, 1);
+	assert.equal(parsed.messages[1].timestamp, TS_TODAY + 1000);
+	assert.equal(parsed.messages[4].afterContextChange, true, "usage entries must not clear the pending context change");
+});
+
+test("collectUsageData counts Pi usage entries under their model without inflating messages, deduping forked copies", async (t) => {
+	const { sessionsDir, cachePath } = fixture(t);
+	const copied = usageEntryLine({ id: "sub-a", ts: TS_TODAY + 1000, cost: 2, input: 20, output: 2 });
+	const warm = usageEntryLine({ id: "warm-a", ts: TS_TODAY + 2000, kind: "cache_warm", provider: "anthropic", model: "claude-opus-5-5", cost: 3, input: 0, output: 0, cacheRead: 30 });
+	writeFileSync(join(sessionsDir, "a.jsonl"), [sessionLine("s1", TS_TODAY, "/projects/sub"), assistantLine({ ts: TS_TODAY, cost: 1, input: 10, output: 1 }), copied, warm].join("\n") + "\n");
+	writeFileSync(join(sessionsDir, "b.jsonl"), [sessionLine("s2", TS_TODAY, "/projects/sub"), copied, usageEntryLine({ id: "sub-b", ts: TS_TODAY + 1000, cost: 2, input: 20, output: 2 })].join("\n") + "\n");
+
+	const data = await collectUsageData({ sessionsDir, cachePath, now: NOW });
+	assert.ok(data);
+	assert.equal(data.today.totals.cost, 1 + 2 + 2 + 3, "one copied entry plus one distinct entry and the warm-up");
+	assert.equal(data.today.totals.messages, 1, "Msgs remains an assistant-message count");
+	assert.equal(data.today.totals.tokens.cacheRead, 30);
+	const model = data.today.providers.get("openai-codex")?.models.get("gpt-6.3-astra");
+	assert.ok(model);
+	assert.equal(model.cost, 4);
+	assert.equal(model.messages, 0);
+	assert.equal(model.tokens.input, 40);
+	assert.equal(model.tokens.output, 4);
+	const warmModel = data.today.providers.get("anthropic")?.models.get("claude-opus-5-5");
+	assert.equal(warmModel.cost, 3);
+	assert.equal(warmModel.tokens.cacheRead, 30);
+	assert.equal(data.today.providers.get("Tools"), undefined, "attributed entries are not lumped into Tools/summaries");
+
+	const hourMs = 3_600_000;
+	const bucket = data.hourly.get(Math.floor(TS_TODAY / hourMs) * hourMs);
+	const subCell = bucket.get("openai-codex\u0000gpt-6.3-astra\u0000");
+	assert.equal(subCell.cost, 4); assert.equal(subCell.messages, 0); assert.equal(subCell.input, 40);
+	const warmCell = bucket.get("anthropic\u0000claude-opus-5-5\u0000");
+	assert.equal(warmCell.cacheRead, 30); assert.equal(warmCell.messages, 0);
+
+	const progress = [];
+	const again = await collectUsageData({ sessionsDir, cachePath, now: NOW, onProgress: (p) => progress.push(p) });
+	assert.ok(progress.every((p) => p.filesToParse === 0), "second read comes from the cache");
+	assert.equal(again.today.providers.get("openai-codex").models.get("gpt-6.3-astra").cost, 4, "cached parse keeps the attribution");
+	assert.equal(again.today.providers.get("anthropic").models.get("claude-opus-5-5").tokens.cacheRead, 30);
+});
+
+test("collectUsageData rescans files cached by v6, which predates usage entries", async (t) => {
+	const { sessionsDir, cachePath } = fixture(t);
+	const file = join(sessionsDir, "a.jsonl");
+	writeFileSync(file, [sessionLine("s1", TS_TODAY), usageEntryLine({ id: "sub-a", ts: TS_TODAY + 1000, cost: 2, input: 20, output: 2 })].join("\n") + "\n");
+	const { size, mtimeMs } = statSync(file);
+	// A v6 cache that matches the file exactly but holds no usage-entry messages.
+	writeFileSync(cachePath, JSON.stringify({ version: 6, names: [], files: { [file]: { size, mtimeMs, sessionId: "s1", cwd: "/tmp", messages: [], toolUsages: [] } } }));
+	const data = await collectUsageData({ sessionsDir, cachePath, now: NOW });
+	assert.equal(data.today.totals.cost, 2);
+	assert.equal(JSON.parse(readFileSync(cachePath, "utf8")).version, 7);
 });
 
 test("This Month is ordered between Last Week and Last 30 Days", () => {
@@ -774,7 +851,7 @@ test("collectUsageData survives a corrupt cache file", async (t) => {
 
 	// Cache was rebuilt.
 	const cacheJson = JSON.parse(readFileSync(cachePath, "utf8"));
-	assert.equal(cacheJson.version, 6);
+	assert.equal(cacheJson.version, 7);
 });
 
 test("collectUsageData works with the cache disabled", async (t) => {
@@ -888,10 +965,14 @@ test("loadUsageCache rejects wrong versions and malformed entries", async (t) =>
 	writeFileSync(cachePath, JSON.stringify({ version: 5, names: [], files: {} }));
 	assert.equal((await loadUsageCache(cachePath)).size, 0);
 
+	// v6 caches predate Pi usage entries (cache warming, subagents).
+	writeFileSync(cachePath, JSON.stringify({ version: 6, names: [], files: {} }));
+	assert.equal((await loadUsageCache(cachePath)).size, 0);
+
 	writeFileSync(
 		cachePath,
 		JSON.stringify({
-			version: 6,
+			version: 7,
 			names: ["p", "m", "high", "entry-a"],
 			files: {
 				"/ok.jsonl": { size: 1, mtimeMs: 2, sessionId: "s", cwd: "/w", messages: [[0, 1, 1, 1, 1, 0, 0, TS_TODAY, 2, 5, 1, 1, 3]], toolUsages: [] },

@@ -322,6 +322,11 @@ const PATTERN_CONTEXT_EDIT_COMPACT = Buffer.from('"type":"context_edit"');
 const PATTERN_CONTEXT_EDIT_SPACED = Buffer.from('"type": "context_edit"');
 const PATTERN_BRANCH_SUMMARY_COMPACT = Buffer.from('"type":"branch_summary"');
 const PATTERN_BRANCH_SUMMARY_SPACED = Buffer.from('"type": "branch_summary"');
+// Pi 1.6+ usage entries: model-attributed usage outside assistant messages, such as
+// cache warming (`kind: "cache_warm"`) or a subagent recorded with Pi 1.8's
+// `pi.appendUsage()` (`kind: "subagent"`).
+const PATTERN_USAGE_ENTRY_COMPACT = Buffer.from('"type":"usage"');
+const PATTERN_USAGE_ENTRY_SPACED = Buffer.from('"type": "usage"');
 // pi-subagents versions predating Pi 0.81 persisted child usage in details but
 // could not put it on the canonical tool-result usage field. Their tool names
 // are near the start of the line, so we can recover those records without
@@ -366,6 +371,20 @@ function parsedTimestamp(messageTimestamp: unknown, entryTimestamp: unknown): nu
 			? messageTimestamp
 			: new Date(String(messageTimestamp ?? entryTimestamp ?? "")).getTime();
 	return Number.isFinite(parsed) ? parsed : 0;
+}
+
+/**
+ * A Pi usage entry names the provider/model that incurred it, so it is attributed
+ * to that model. It is not an assistant turn: it counts toward cost and tokens but
+ * not message counts or turn/cache insights, and copies in forked sessions dedupe
+ * by entry id like other auxiliary usage.
+ */
+function usageEntryMessage(entry: Record<string, unknown>, usage: UsageAmount): SessionMessage {
+	const attributed = typeof entry.provider === "string" && entry.provider !== "" && typeof entry.model === "string" && entry.model !== "";
+	return {
+		...auxiliaryMessage(usage, parsedTimestamp(undefined, entry.timestamp), typeof entry.id === "string" ? entry.id : ""),
+		...(attributed ? { provider: entry.provider as string, model: entry.model as string, thinkingLevel: "" } : {}),
+	};
 }
 
 function auxiliaryMessage(usage: UsageAmount, timestamp: number, sourceId: string): SessionMessage {
@@ -664,11 +683,13 @@ function lineMightBeRelevant(line: Buffer): boolean {
 		head.includes(PATTERN_COMPACTION_COMPACT) ||
 		head.includes(PATTERN_CONTEXT_EDIT_COMPACT) ||
 		head.includes(PATTERN_BRANCH_SUMMARY_COMPACT) ||
+		head.includes(PATTERN_USAGE_ENTRY_COMPACT) ||
 		head.includes(PATTERN_SESSION_SPACED) ||
 		head.includes(PATTERN_THINKING_SPACED) ||
 		head.includes(PATTERN_COMPACTION_SPACED) ||
 		head.includes(PATTERN_CONTEXT_EDIT_SPACED) ||
-		head.includes(PATTERN_BRANCH_SUMMARY_SPACED)
+		head.includes(PATTERN_BRANCH_SUMMARY_SPACED) ||
+		head.includes(PATTERN_USAGE_ENTRY_SPACED)
 	);
 }
 
@@ -728,6 +749,9 @@ export async function parseSessionBuffer(buffer: Buffer, signal?: AbortSignal): 
 				} else if (entry.type === "branch_summary") {
 					const usage = parseUsageAmount(entry.usage);
 					if (usage) messages.push(auxiliaryMessage(usage, parsedTimestamp(undefined, entry.timestamp), typeof entry.id === "string" ? entry.id : ""));
+				} else if (entry.type === "usage") {
+					const usage = parseUsageAmount(entry.usage);
+					if (usage) messages.push(usageEntryMessage(entry, usage));
 				} else if (entry.type === "message" && entry.message?.role === "assistant") {
 					const msg = entry.message;
 					if (msg.usage && msg.provider && msg.model) {
@@ -769,7 +793,7 @@ export async function parseSessionBuffer(buffer: Buffer, signal?: AbortSignal): 
 // On-disk cache
 // =============================================================================
 
-const CACHE_VERSION = 6;
+const CACHE_VERSION = 7;
 
 type CachedMessageTuple = [
 	providerIdx: number,
@@ -1818,8 +1842,8 @@ function computeInsights(raw: PeriodRawData, trend: TrendInfo | null): PeriodIns
 			insights.push({
 				kind: "structure",
 				stat: fmtPercent(pct),
-				headline: "of your cost came from usage reported by tools and conversation summaries",
-				advice: "Pi records this separately because it cannot be attributed reliably to a specific provider and model.",
+				headline: "of your cost was recorded outside assistant messages",
+				advice: "This covers usage reported by tools and subagents, conversation summaries, and cache warming. It counts toward totals but not toward per-message turn and cache insights.",
 			});
 		}
 	}
