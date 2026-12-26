@@ -222,6 +222,30 @@ On narrow terminals, `/usage` automatically switches to a compact table instead 
 | `a` | Show all series *(graphs)* / reset filter and hides *(table)* |
 | `q` / `Esc` | Close |
 
+## Usage data API
+
+Other extensions can import `@tmustier/pi-usage-extension/data` without loading the dashboard. The npm package ships TypeScript source: use Pi's loader or Jiti, not Node's built-in type stripping inside `node_modules`.
+
+```ts
+import { collectUsageData, type UsageRecord } from "@tmustier/pi-usage-extension/data";
+
+// Collect fresh prompt sizes for this week's assistant requests.
+const sizes: number[] = [];
+const data = await collectUsageData({
+    onUsage(record: UsageRecord) {
+        if (record.source === "assistant" && record.periods.includes("thisWeek")) {
+            sizes.push(record.input + record.cacheWrite);
+        }
+    },
+});
+if (data) console.log(data.thisWeek.totals, sizes);
+```
+
+- `collectUsageData(options?: CollectUsageOptions)` returns the dashboard's `UsageData` asynchronously. It uses the same session discovery, cache and local periods by default. Override `sessionsDir`, `cachePath` (`null` disables caching) or `now` as needed. If cancelled via `signal`, discard any samples when the result is `null`.
+- `onUsage` is optional and synchronous. It receives one independent copy per counted record after nested-tool reconciliation, deduplication and provider exclusions, with `provider`, `model`, `source` (`assistant` or `auxiliary`) and all matching `periods` (`TabName[]`). Auxiliary records can represent multiple calls. Only assistant records count towards `messages`.
+- Token counts are `input`, `output`, `cacheRead`, `cacheWrite` and `reasoning` (part of output). `cost` is the dashboard's recorded USD total. `costComponents` contains only reported, finite, non-negative `input`, `output`, `cacheRead` and `cacheWrite` costs in USD. A missing component or breakdown is unknown, not zero. Components need not sum to `cost`.
+- For a single JSONL buffer, `await parseSessionBuffer(buffer)` returns a `ParsedSessionFile` **before** reconciliation, deduplication or exclusions. Unlike the observer, the raw result includes local session metadata. The on-disk cache is not a public interface.
+
 ## Performance & Caching
 
 `/usage` builds its stats from every session JSONL file in Pi's session directory (see [Data Source](#data-source)). To keep opens fast on large histories (multi-GB, thousands of files):
@@ -229,7 +253,7 @@ On narrow terminals, `/usage` automatically switches to a compact table instead 
 - **On-disk cache.** Per-file extraction results are cached in `<agentDir>/usage-extension-cache.json` (respects `PI_CODING_AGENT_DIR`), keyed by file size + mtime. Warm opens only re-parse session files that changed since the last run — on a 5.2 GB / 3,310-file corpus that takes the open from ~17 s to ~0.3 s.
 - **First open** after install (or after deleting the cache) does a one-off full build, showing the usual cancellable loader. Cancelling saves partial progress, so the next open resumes where it left off.
 - The cache is safe to delete at any time; it is rebuilt automatically. Corrupt or version-mismatched caches are ignored and rebuilt rather than trusted.
-- **0.9.3 bumps the cache format to v5** to retain child-session linkage for tool-usage reconciliation (v4 added Pi 0.81.0 tool and summary usage; v3 added session working directory and compaction markers; v2 added thinking level and reasoning tokens). The first open after upgrading does a one-off full rebuild (with a progress message and live file counter), then warm opens are fast again.
+- **Cache format v7** retains reported cost components for assistant, tool and summary usage. The first open after upgrading from an older format does a one-off full rebuild, then warm opens reuse those values.
 - Large nested-agent tool results use an allocation-safe metadata parser: multi-megabyte output bodies are scanned as bytes rather than decoded and JSON-parsed in full.
 
 ## Provider Notes

@@ -178,13 +178,31 @@ export const AUXILIARY_PROVIDER = "Tools";
 export const AUXILIARY_MODEL = "summaries";
 export const AUXILIARY_THINKING_LEVEL = "Tools/summaries";
 
+export interface CostComponents {
+	input?: number;
+	output?: number;
+	cacheRead?: number;
+	cacheWrite?: number;
+}
+
 export interface UsageAmount {
+	/** Recorded USD total, not a sum of the available components. */
 	cost: number;
+	/** Recorded USD by category. Missing means unknown, not zero. */
+	costComponents?: CostComponents;
 	input: number;
 	output: number;
 	cacheRead: number;
 	cacheWrite: number;
 	reasoning: number;
+}
+
+/** One contribution to the dashboard, regardless of how many periods it falls in. */
+export interface UsageRecord extends UsageAmount {
+	provider: string;
+	model: string;
+	source: UsageSource;
+	periods: TabName[];
 }
 
 export interface SessionMessage extends UsageAmount {
@@ -337,24 +355,34 @@ function finiteNumber(value: unknown): number {
 	return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
 
-function parseUsageAmount(value: unknown): UsageAmount | null {
-	if (!value || typeof value !== "object") return null;
-	const persisted = value as Record<string, unknown>;
-	const costValue = persisted.cost;
-	const cost =
-		typeof costValue === "number"
-			? finiteNumber(costValue)
-			: costValue && typeof costValue === "object"
-				? finiteNumber((costValue as Record<string, unknown>).total)
-				: 0;
-	const usage = {
-		cost,
+function isCostComponent(value: unknown): value is number {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function readUsageAmount(persisted: Record<string, unknown>, source: UsageSource): UsageAmount {
+	const cost = persisted.cost && typeof persisted.cost === "object" ? persisted.cost as Record<string, unknown> : null;
+	// Legacy nested tools can report a scalar cost instead of Pi's cost object.
+	const total = cost ? cost.total : source === "auxiliary" ? persisted.cost : 0;
+	const usage: UsageAmount = {
+		cost: finiteNumber(total),
 		input: finiteNumber(persisted.input),
 		output: finiteNumber(persisted.output),
 		cacheRead: finiteNumber(persisted.cacheRead),
 		cacheWrite: finiteNumber(persisted.cacheWrite),
 		reasoning: finiteNumber(persisted.reasoning),
 	};
+	if (cost) {
+		for (const key of ["input", "output", "cacheRead", "cacheWrite"] as const) {
+			const part = cost[key];
+			if (isCostComponent(part)) (usage.costComponents ??= {})[key] = part;
+		}
+	}
+	return usage;
+}
+
+function parseUsageAmount(value: unknown): UsageAmount | null {
+	if (!value || typeof value !== "object") return null;
+	const usage = readUsageAmount(value as Record<string, unknown>, "auxiliary");
 	return usage.cost === 0 && usage.input === 0 && usage.output === 0 && usage.cacheRead === 0 && usage.cacheWrite === 0
 		? null
 		: usage;
@@ -730,7 +758,7 @@ export async function parseSessionBuffer(buffer: Buffer, signal?: AbortSignal): 
 					if (usage) messages.push(auxiliaryMessage(usage, parsedTimestamp(undefined, entry.timestamp), typeof entry.id === "string" ? entry.id : ""));
 				} else if (entry.type === "message" && entry.message?.role === "assistant") {
 					const msg = entry.message;
-					if (msg.usage && msg.provider && msg.model) {
+					if (msg.usage && typeof msg.provider === "string" && msg.provider && typeof msg.model === "string" && msg.model) {
 						const fallbackTs = entry.timestamp ? new Date(entry.timestamp).getTime() : 0;
 						messages.push({
 							provider: msg.provider,
@@ -738,12 +766,7 @@ export async function parseSessionBuffer(buffer: Buffer, signal?: AbortSignal): 
 							thinkingLevel,
 							source: "assistant",
 							sourceId: "",
-							cost: msg.usage.cost?.total || 0,
-							input: msg.usage.input || 0,
-							output: msg.usage.output || 0,
-							cacheRead: msg.usage.cacheRead || 0,
-							cacheWrite: msg.usage.cacheWrite || 0,
-							reasoning: msg.usage.reasoning || 0,
+							...readUsageAmount(msg.usage, "assistant"),
 							timestamp: msg.timestamp || (Number.isNaN(fallbackTs) ? 0 : fallbackTs),
 							afterContextChange: contextChangePending,
 						});
@@ -769,7 +792,28 @@ export async function parseSessionBuffer(buffer: Buffer, signal?: AbortSignal): 
 // On-disk cache
 // =============================================================================
 
-const CACHE_VERSION = 6;
+const CACHE_VERSION = 7;
+
+type CachedCosts = [input: number | null, output: number | null, cacheRead: number | null, cacheWrite: number | null] | null;
+
+function cacheCosts(parts?: CostComponents): CachedCosts {
+	return parts ? [parts.input ?? null, parts.output ?? null, parts.cacheRead ?? null, parts.cacheWrite ?? null] : null;
+}
+
+/** A null slot means unknown; a missing or malformed slot invalidates the file. */
+function restoreCosts(usage: UsageAmount, parts: CachedCosts): boolean {
+	if (parts === null) return true;
+	if (!Array.isArray(parts) || parts.length !== 4 || !parts.every((part) => part === null || isCostComponent(part))) return false;
+	if (parts.every((part) => part === null)) return false;
+	const [input, output, cacheRead, cacheWrite] = parts;
+	const costs: CostComponents = {};
+	if (input !== null) costs.input = input;
+	if (output !== null) costs.output = output;
+	if (cacheRead !== null) costs.cacheRead = cacheRead;
+	if (cacheWrite !== null) costs.cacheWrite = cacheWrite;
+	usage.costComponents = costs;
+	return true;
+}
 
 type CachedMessageTuple = [
 	providerIdx: number,
@@ -785,6 +829,7 @@ type CachedMessageTuple = [
 	afterContextChange: 0 | 1,
 	auxiliary: 0 | 1,
 	sourceIdIdx: number,
+	costComponents: CachedCosts,
 ];
 
 type CachedUsageTuple = [
@@ -794,6 +839,7 @@ type CachedUsageTuple = [
 	cacheRead: number,
 	cacheWrite: number,
 	reasoning: number,
+	costComponents: CachedCosts,
 ];
 
 type CachedChildToolUsageTuple = [
@@ -853,7 +899,7 @@ export async function loadUsageCache(cachePath: string): Promise<Map<string, Cac
 		const messages: SessionMessage[] = [];
 		let valid = true;
 		for (const tuple of entry.messages) {
-			if (!Array.isArray(tuple) || tuple.length !== 13) {
+			if (!Array.isArray(tuple) || tuple.length !== 14) {
 				valid = false;
 				break;
 			}
@@ -871,21 +917,26 @@ export async function loadUsageCache(cachePath: string): Promise<Map<string, Cac
 				valid = false;
 				break;
 			}
-			messages.push({
+			const message: SessionMessage = {
 				provider,
 				model,
 				thinkingLevel,
 				source: tuple[11] === 1 ? "auxiliary" : "assistant",
 				sourceId,
-				cost: Number(tuple[2]) || 0,
-				input: Number(tuple[3]) || 0,
-				output: Number(tuple[4]) || 0,
-				cacheRead: Number(tuple[5]) || 0,
-				cacheWrite: Number(tuple[6]) || 0,
+				cost: finiteNumber(tuple[2]),
+				input: finiteNumber(tuple[3]),
+				output: finiteNumber(tuple[4]),
+				cacheRead: finiteNumber(tuple[5]),
+				cacheWrite: finiteNumber(tuple[6]),
 				timestamp: Number(tuple[7]) || 0,
-				reasoning: Number(tuple[9]) || 0,
+				reasoning: finiteNumber(tuple[9]),
 				afterContextChange: tuple[10] === 1,
-			});
+			};
+			if (!restoreCosts(message, tuple[13])) {
+				valid = false;
+				break;
+			}
+			messages.push(message);
 		}
 		if (!valid) continue;
 		const toolUsages: ToolUsageRecord[] = [];
@@ -935,10 +986,8 @@ export async function loadUsageCache(cachePath: string): Promise<Map<string, Cac
 }
 
 function cachedUsageAmount(value: unknown): UsageAmount | null {
-	if (!Array.isArray(value) || value.length !== 6 || value.some((part) => typeof part !== "number" || !Number.isFinite(part))) {
-		return null;
-	}
-	return {
+	if (!Array.isArray(value) || value.length !== 7 || !value.slice(0, 6).every(Number.isFinite)) return null;
+	const usage: UsageAmount = {
 		cost: value[0],
 		input: value[1],
 		output: value[2],
@@ -946,10 +995,11 @@ function cachedUsageAmount(value: unknown): UsageAmount | null {
 		cacheWrite: value[4],
 		reasoning: value[5],
 	};
+	return restoreCosts(usage, value[6]) ? usage : null;
 }
 
 function cacheUsageAmount(usage: UsageAmount): CachedUsageTuple {
-	return [usage.cost, usage.input, usage.output, usage.cacheRead, usage.cacheWrite, usage.reasoning];
+	return [usage.cost, usage.input, usage.output, usage.cacheRead, usage.cacheWrite, usage.reasoning, cacheCosts(usage.costComponents)];
 }
 
 export async function saveUsageCache(cachePath: string, states: Map<string, CachedFileState>): Promise<void> {
@@ -986,6 +1036,7 @@ export async function saveUsageCache(cachePath: string, states: Map<string, Cach
 				m.afterContextChange ? 1 : 0,
 				m.source === "auxiliary" ? 1 : 0,
 				intern(m.source === "auxiliary" ? m.sourceId : ""),
+				cacheCosts(m.costComponents),
 			]),
 			toolUsages: state.parsed.toolUsages.map((tool): CachedToolUsageTuple => [
 				intern(tool.sourceId),
@@ -1177,7 +1228,8 @@ function addMessagesToUsageData(
 	thisMonthStartMs: number,
 	last30DaysStartMs: number,
 	rawByPeriod: Record<TabName, PeriodRawData>,
-	costByDayIdx: Map<number, number>
+	costByDayIdx: Map<number, number>,
+	onUsage: CollectUsageOptions["onUsage"]
 ): void {
 	const sessionContributed = { today: false, thisWeek: false, lastWeek: false, thisMonth: false, last30Days: false, allTime: false };
 
@@ -1204,6 +1256,14 @@ function addMessagesToUsageData(
 			thisMonthStartMs,
 			last30DaysStartMs
 		);
+		if (onUsage) {
+			const { provider, model, source, cost, input, output, cacheRead, cacheWrite, reasoning, costComponents } = msg;
+			const record: UsageRecord = {
+				provider, model, source, cost, input, output, cacheRead, cacheWrite, reasoning, periods: [...periods],
+			};
+			if (costComponents) record.costComponents = { ...costComponents };
+			onUsage(record);
+		}
 		const tokens = {
 			// Count fresh tokens processed this turn.
 			// Include cacheWrite because those prompt tokens were newly written and billed.
@@ -1407,6 +1467,8 @@ export interface CollectUsageOptions {
 	signal?: AbortSignal;
 	/** Called once before parsing begins and periodically while files are parsed. */
 	onProgress?: (progress: CollectProgress) => void;
+	/** Synchronously observe a copy of each counted record after deduplication and provider exclusions. */
+	onUsage?: (record: UsageRecord) => void;
 	/** Defaults to the directory where Pi keeps sessions. */
 	sessionsDir?: string;
 	/** Defaults to `<agentDir>/usage-extension-cache.json`. Pass `null` to disable the on-disk cache. */
@@ -1658,7 +1720,8 @@ export async function collectUsageData(options: CollectUsageOptions = {}): Promi
 			thisMonthStartMs,
 			last30DaysStartMs,
 			rawByPeriod,
-			costByDayIdx
+			costByDayIdx,
+			options.onUsage
 		);
 	}
 

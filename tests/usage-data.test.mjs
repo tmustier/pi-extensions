@@ -3,6 +3,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { createJiti } from "jiti";
 
 import { homedir } from "node:os";
 
@@ -299,6 +300,18 @@ test("parseSessionBuffer ignores pre-filter false positives and messages without
 	assert.equal(parsed.messages.length, 0);
 });
 
+test("parseSessionBuffer keeps usage fields numeric and only reports valid cost components", async () => {
+	const turn = JSON.parse(assistantLine({ ts: TS_TODAY }));
+	turn.message.usage = { input: { text: "not a count" }, output: "1", cost: { total: 4, input: false, output: -1 } };
+	const content = [JSON.stringify(turn), assistantLine({ ts: TS_TODAY, provider: { name: "not a provider" } })];
+	const { messages } = await parseSessionBuffer(Buffer.from(content.join("\n")));
+	assert.equal(messages.length, 1);
+	assert.equal(messages[0].input, 0);
+	assert.equal(messages[0].output, 0);
+	assert.equal(messages[0].cost, 4);
+	assert.equal(messages[0].costComponents, undefined);
+});
+
 test("parseSessionBuffer falls back to the entry timestamp when the message has none", async () => {
 	const iso = new Date(TS_TODAY).toISOString();
 	const content = [
@@ -386,6 +399,62 @@ test("collectUsageData aggregates periods, providers, and dedupes branched histo
 	assert.equal(openai.cost, 4);
 });
 
+test("onUsage observes the dashboard's deduped records and recorded cost components cold and warm", async (t) => {
+	// Resolve the npm subpath as a package self-reference through Pi's TypeScript loader.
+	const jiti = createJiti(new URL("../usage-extension/index.ts", import.meta.url).href);
+	const api = await jiti.import("@tmustier/pi-usage-extension/data");
+	const { sessionsDir, cachePath } = fixture(t);
+	const turn = JSON.parse(assistantLine({ ts: TS_TODAY, input: 10, output: 4, cacheRead: 30, cacheWrite: 5, reasoning: 2 }));
+	turn.message.usage.cost = { total: 9, input: 0, output: 2, cacheRead: 1, cacheWrite: 3 };
+	const tool = JSON.parse(toolResultLine({ ts: TS_TODAY + 1 }));
+	tool.message.usage.cost = { total: 3, input: "1", output: 0, cacheRead: null, cacheWrite: -1, other: 42 };
+	const lines = [
+		JSON.stringify(turn),
+		assistantLine({ ts: TS_LAST_WEEK, input: 80, cost: 2 }),
+		assistantLine({ ts: TS_TODAY + 2, provider: "fake-provider" }),
+		JSON.stringify(tool),
+	];
+	for (const id of ["original", "copy"]) {
+		writeFileSync(join(sessionsDir, `${id}.jsonl`), [sessionLine(id, TS_LAST_WEEK), ...lines].join("\n"));
+	}
+
+	const raw = await api.parseSessionBuffer(Buffer.from(lines.join("\n")));
+	assert.equal(raw.messages[0].costComponents.input, 0);
+	assert.equal(raw.messages[1].costComponents, undefined);
+
+	const expected = await collectUsageData({ sessionsDir, cachePath: null, now: NOW });
+	for (const filesToParse of [2, 0]) {
+		const records = [];
+		const data = await api.collectUsageData({
+			sessionsDir, cachePath, now: NOW,
+			onProgress: (progress) => assert.equal(progress.filesToParse, filesToParse),
+			onUsage(record) {
+				records.push(structuredClone(record));
+				record.input = 0;
+				record.periods.length = 0;
+				if (record.costComponents) record.costComponents.output = 99;
+			},
+		});
+		assert.deepEqual(data, expected);
+		assert.equal(data.allTime.totals.cost, 14, "native totals, not the sum of components");
+		assert.equal(records.length, 3);
+		const assistants = records.filter((r) => r.source === "assistant");
+		assert.deepEqual(assistants.map((r) => r.input).sort((a, b) => a - b), [10, 80]);
+		assert.deepEqual(assistants.find((r) => r.periods.includes("today")), {
+			provider: "anthropic", model: "claude-fable-5", source: "assistant",
+			input: 10, output: 4, cacheRead: 30, cacheWrite: 5, reasoning: 2, cost: 9,
+			costComponents: { input: 0, output: 2, cacheRead: 1, cacheWrite: 3 },
+			periods: ["allTime", "today", "thisWeek", "thisMonth", "last30Days"],
+		});
+		assert.equal(assistants.find((r) => r.periods.includes("lastWeek")).costComponents, undefined);
+		assert.deepEqual(records.find((r) => r.source === "auxiliary").costComponents, { output: 0 });
+		for (const period of TAB_ORDER) {
+			const total = records.filter((r) => r.periods.includes(period)).reduce((sum, r) => sum + r.cost, 0);
+			assert.equal(total, data[period].totals.cost);
+		}
+	}
+});
+
 test("collectUsageData includes tool and summary usage without inflating assistant message counts", async (t) => {
 	const { sessionsDir, cachePath } = fixture(t);
 	writeFileSync(
@@ -460,7 +529,9 @@ test("collectUsageData suppresses canonical tool usage already present in a link
 		].join("\n") + "\n"
 	);
 
-	const data = await collectUsageData({ sessionsDir, cachePath, now: NOW });
+	const sources = [];
+	const data = await collectUsageData({ sessionsDir, cachePath, now: NOW, onUsage: (r) => sources.push(r.source) });
+	assert.deepEqual(sources, ["assistant"]);
 	assert.equal(data.today.totals.cost, 3);
 	assert.equal(data.today.totals.messages, 1);
 	assert.equal(data.today.totals.sessions, 1, "the empty parent must not become a second contributing session");
@@ -531,7 +602,12 @@ test("collectUsageData backfills legacy nested usage only when no scanned child 
 		].join("\n") + "\n"
 	);
 
-	const data = await collectUsageData({ sessionsDir, cachePath, now: NOW });
+	const auxiliary = [];
+	const data = await collectUsageData({
+		sessionsDir, cachePath, now: NOW,
+		onUsage: (r) => { if (r.source === "auxiliary") auxiliary.push(r); },
+	});
+	assert.deepEqual(auxiliary.map((r) => [r.cost, r.costComponents]), [[3, undefined]]);
 	assert.equal(data.today.totals.cost, 20, "$17 in the child session plus only the missing $3 legacy result");
 	assert.equal(data.today.totals.messages, 3);
 	assert.equal(data.today.providers.get("Tools").cost, 3);
@@ -774,7 +850,7 @@ test("collectUsageData survives a corrupt cache file", async (t) => {
 
 	// Cache was rebuilt.
 	const cacheJson = JSON.parse(readFileSync(cachePath, "utf8"));
-	assert.equal(cacheJson.version, 6);
+	assert.equal(cacheJson.version, 7);
 });
 
 test("collectUsageData works with the cache disabled", async (t) => {
@@ -888,20 +964,28 @@ test("loadUsageCache rejects wrong versions and malformed entries", async (t) =>
 	writeFileSync(cachePath, JSON.stringify({ version: 5, names: [], files: {} }));
 	assert.equal((await loadUsageCache(cachePath)).size, 0);
 
+	// v6 has no per-category costs, even for files that otherwise appear current.
+	const old = { size: 1, mtimeMs: 2, sessionId: "s", cwd: "/w", messages: [], toolUsages: [] };
+	writeFileSync(cachePath, JSON.stringify({ version: 6, names: [], files: { "/old.jsonl": old } }));
+	assert.equal((await loadUsageCache(cachePath)).size, 0);
+
 	writeFileSync(
 		cachePath,
 		JSON.stringify({
-			version: 6,
+			version: 7,
 			names: ["p", "m", "high", "entry-a"],
 			files: {
-				"/ok.jsonl": { size: 1, mtimeMs: 2, sessionId: "s", cwd: "/w", messages: [[0, 1, 1, 1, 1, 0, 0, TS_TODAY, 2, 5, 1, 1, 3]], toolUsages: [] },
+				"/ok.jsonl": { size: 1, mtimeMs: 2, sessionId: "s", cwd: "/w", messages: [[0, 1, 1, 1, 1, 0, 0, TS_TODAY, 2, 5, 1, 1, 3, null]], toolUsages: [] },
+				"/narrow.jsonl": { ...old, messages: [[0, 1, 1, 1, 1, 0, 0, TS_TODAY, 2, 5, 1, 1, 3]] },
+				"/bad-cost.jsonl": { ...old, messages: [[0, 1, 1, 1, 1, 0, 0, TS_TODAY, 2, 5, 1, 1, 3, [0, "1", 2, 3]]] },
+				"/bad-tool-cost.jsonl": { ...old, toolUsages: [[3, TS_TODAY, [1, 2, 3, 4, 5, 6, [0]], 3, []]] },
 				"/bad-tuple.jsonl": { size: 1, mtimeMs: 2, sessionId: "s", cwd: "/w", messages: [[0, 1, 1]], toolUsages: [] },
-				"/bad-name-idx.jsonl": { size: 1, mtimeMs: 2, sessionId: "s", cwd: "/w", messages: [[7, 1, 1, 1, 1, 0, 0, TS_TODAY, 2, 0, 0, 0, 3]], toolUsages: [] },
-				"/bad-level-idx.jsonl": { size: 1, mtimeMs: 2, sessionId: "s", cwd: "/w", messages: [[0, 1, 1, 1, 1, 0, 0, TS_TODAY, 9, 0, 0, 0, 3]], toolUsages: [] },
-				"/bad-source.jsonl": { size: 1, mtimeMs: 2, sessionId: "s", cwd: "/w", messages: [[0, 1, 1, 1, 1, 0, 0, TS_TODAY, 2, 0, 0, 7, 3]], toolUsages: [] },
-				"/bad-source-id.jsonl": { size: 1, mtimeMs: 2, sessionId: "s", cwd: "/w", messages: [[0, 1, 1, 1, 1, 0, 0, TS_TODAY, 2, 0, 0, 0, 9]], toolUsages: [] },
+				"/bad-name-idx.jsonl": { size: 1, mtimeMs: 2, sessionId: "s", cwd: "/w", messages: [[7, 1, 1, 1, 1, 0, 0, TS_TODAY, 2, 0, 0, 0, 3, null]], toolUsages: [] },
+				"/bad-level-idx.jsonl": { size: 1, mtimeMs: 2, sessionId: "s", cwd: "/w", messages: [[0, 1, 1, 1, 1, 0, 0, TS_TODAY, 9, 0, 0, 0, 3, null]], toolUsages: [] },
+				"/bad-source.jsonl": { size: 1, mtimeMs: 2, sessionId: "s", cwd: "/w", messages: [[0, 1, 1, 1, 1, 0, 0, TS_TODAY, 2, 0, 0, 7, 3, null]], toolUsages: [] },
+				"/bad-source-id.jsonl": { size: 1, mtimeMs: 2, sessionId: "s", cwd: "/w", messages: [[0, 1, 1, 1, 1, 0, 0, TS_TODAY, 2, 0, 0, 0, 9, null]], toolUsages: [] },
 				"/bad-tool.jsonl": { size: 1, mtimeMs: 2, sessionId: "s", cwd: "/w", messages: [], toolUsages: [[3, TS_TODAY, [1, 2], 3, []]] },
-				"/no-cwd.jsonl": { size: 1, mtimeMs: 2, sessionId: "s", messages: [[0, 1, 1, 1, 1, 0, 0, TS_TODAY, 2, 0, 0, 0, 3]], toolUsages: [] },
+				"/no-cwd.jsonl": { size: 1, mtimeMs: 2, sessionId: "s", messages: [[0, 1, 1, 1, 1, 0, 0, TS_TODAY, 2, 0, 0, 0, 3, null]], toolUsages: [] },
 				"/bad-shape.jsonl": { size: "x", mtimeMs: 2, sessionId: "s", cwd: "/w", messages: [], toolUsages: [] },
 			},
 		})
