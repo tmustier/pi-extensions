@@ -16,7 +16,7 @@
   "homepage": "https://github.com/tmustier/pi-extensions/tree/main/usage-extension",
   "exports": {
     ".": "./index.ts",
-    "./data": "./data.ts",
+    "./data": "./api.ts",
     "./*": ["./*", "./*.ts"]
   },
   "pi": {

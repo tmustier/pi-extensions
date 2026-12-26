@@ -244,7 +244,7 @@ if (data) console.log(data.thisWeek.totals, sizes);
 - `collectUsageData(options?: CollectUsageOptions)` returns the dashboard's `UsageData` asynchronously. It uses the same session discovery, cache and local periods by default. Override `sessionsDir`, `cachePath` (`null` disables caching) or `now` as needed. If cancelled via `signal`, discard any samples when the result is `null`.
 - `onUsage` is optional and synchronous. It receives one independent copy per counted record after nested-tool reconciliation, deduplication and provider exclusions, with `provider`, `model`, `source` (`assistant` or `auxiliary`) and all matching `periods` (`TabName[]`). Auxiliary records can represent multiple calls. Only assistant records count towards `messages`.
 - Token counts are `input`, `output`, `cacheRead`, `cacheWrite` and `reasoning` (part of output). `cost` is the dashboard's recorded USD total. `costComponents` contains only reported, finite, non-negative `input`, `output`, `cacheRead` and `cacheWrite` costs in USD. A missing component or breakdown is unknown, not zero. Components need not sum to `cost`.
-- For a single JSONL buffer, `await parseSessionBuffer(buffer)` returns a `ParsedSessionFile` **before** reconciliation, deduplication or exclusions. Unlike the observer, the raw result includes local session metadata. The on-disk cache is not a public interface.
+- `collectUsageData` is the only runtime export of this subpath. Session parsing and the on-disk cache are implementation details.
 
 ## Performance & Caching
 

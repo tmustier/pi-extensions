@@ -403,6 +403,7 @@ test("onUsage observes the dashboard's deduped records and recorded cost compone
 	// Resolve the npm subpath as a package self-reference through Pi's TypeScript loader.
 	const jiti = createJiti(new URL("../usage-extension/index.ts", import.meta.url).href);
 	const api = await jiti.import("@tmustier/pi-usage-extension/data");
+	assert.deepEqual(Object.keys(api), ["collectUsageData"]);
 	const { sessionsDir, cachePath } = fixture(t);
 	const turn = JSON.parse(assistantLine({ ts: TS_TODAY, input: 10, output: 4, cacheRead: 30, cacheWrite: 5, reasoning: 2 }));
 	turn.message.usage.cost = { total: 9, input: 0, output: 2, cacheRead: 1, cacheWrite: 3 };
@@ -418,7 +419,7 @@ test("onUsage observes the dashboard's deduped records and recorded cost compone
 		writeFileSync(join(sessionsDir, `${id}.jsonl`), [sessionLine(id, TS_LAST_WEEK), ...lines].join("\n"));
 	}
 
-	const raw = await api.parseSessionBuffer(Buffer.from(lines.join("\n")));
+	const raw = await parseSessionBuffer(Buffer.from(lines.join("\n")));
 	assert.equal(raw.messages[0].costComponents.input, 0);
 	assert.equal(raw.messages[1].costComponents, undefined);
 
@@ -453,6 +454,25 @@ test("onUsage observes the dashboard's deduped records and recorded cost compone
 			assert.equal(total, data[period].totals.cost);
 		}
 	}
+});
+
+test("aborting in onUsage stops the current file immediately and discards the aggregate", async (t) => {
+	const { sessionsDir, cachePath } = fixture(t);
+	writeFileSync(join(sessionsDir, "a.jsonl"), [
+		sessionLine("s1", TS_TODAY),
+		assistantLine({ ts: TS_TODAY, input: 10 }),
+		assistantLine({ ts: TS_TODAY + 1, input: 20 }),
+	].join("\n"));
+	const controller = new AbortController();
+	const inputs = [];
+	const data = await collectUsageData({
+		sessionsDir, cachePath, now: NOW, signal: controller.signal,
+		onUsage(record) {
+			inputs.push(record.input);
+			controller.abort();
+		},
+	});
+	assert.deepEqual({ inputs, cancelled: data === null }, { inputs: [10], cancelled: true });
 });
 
 test("collectUsageData includes tool and summary usage without inflating assistant message counts", async (t) => {

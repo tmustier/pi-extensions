@@ -1229,7 +1229,8 @@ function addMessagesToUsageData(
 	last30DaysStartMs: number,
 	rawByPeriod: Record<TabName, PeriodRawData>,
 	costByDayIdx: Map<number, number>,
-	onUsage: CollectUsageOptions["onUsage"]
+	onUsage: CollectUsageOptions["onUsage"],
+	signal?: AbortSignal
 ): void {
 	const sessionContributed = { today: false, thisWeek: false, lastWeek: false, thisMonth: false, last30Days: false, allTime: false };
 
@@ -1263,6 +1264,7 @@ function addMessagesToUsageData(
 			};
 			if (costComponents) record.costComponents = { ...costComponents };
 			onUsage(record);
+			if (signal?.aborted) return;
 		}
 		const tokens = {
 			// Count fresh tokens processed this turn.
@@ -1638,6 +1640,7 @@ export async function collectUsageData(options: CollectUsageOptions = {}): Promi
 	}
 
 	// 6. Aggregate in sorted path order with cross-file dedupe.
+	if (signal?.aborted) return null;
 	const data = emptyUsageData({
 		todayMs,
 		weekStartMs,
@@ -1721,8 +1724,10 @@ export async function collectUsageData(options: CollectUsageOptions = {}): Promi
 			last30DaysStartMs,
 			rawByPeriod,
 			costByDayIdx,
-			options.onUsage
+			options.onUsage,
+			signal
 		);
+		if (signal?.aborted) return null;
 	}
 
 	// Burn trend: last 7 calendar days vs the average weekly pace of the prior 28.
