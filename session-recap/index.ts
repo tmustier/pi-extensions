@@ -113,18 +113,31 @@ export function buildRecapContext(
 				usage: { ...message.usage, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
 			};
 		}
-		if (message.role !== "toolResult") return message;
-		return {
-			...message,
-			content: message.content.map((block) => {
-				if (block.type !== "text" || block.text.length <= TOOL_RESULT_EDGE_CHARS * 2) return block;
-				return {
-					...block,
-					text: `${block.text.slice(0, TOOL_RESULT_EDGE_CHARS)}\n… [tool result truncated for recap] …\n${block.text.slice(-TOOL_RESULT_EDGE_CHARS)}`,
-				};
-			}),
-		};
-	});
+		if (message.role === "toolResult") {
+			return {
+				...message,
+				content: message.content.map((block) => {
+					if (block.type !== "text" || block.text.length <= TOOL_RESULT_EDGE_CHARS * 2) return block;
+					return {
+						...block,
+						text: `${block.text.slice(0, TOOL_RESULT_EDGE_CHARS)}\n… [tool result truncated for recap] …\n${block.text.slice(-TOOL_RESULT_EDGE_CHARS)}`,
+					};
+				}),
+			};
+		}
+		if (message.role === "user" && Array.isArray(message.content)) {
+			// Extensions can inject display-only `custom_message` entries with empty content;
+			// convertToLlm turns them into a user message with an empty text block, which
+			// Google Interactions rejects with "Missing text in content of type text".
+			return {
+				...message,
+				content: message.content.filter((block) => !(block.type === "text" && block.text.trim() === "")),
+			};
+		}
+		return message;
+	}).filter(
+		(message) => !(message.role === "user" && Array.isArray(message.content) && message.content.length === 0),
+	);
 	let start = Math.max(0, messages.length - RECENT_MESSAGE_WINDOW);
 	while (start > 0 && messages[start].role === "toolResult") start--;
 	let recentMessages = messages.slice(start);
