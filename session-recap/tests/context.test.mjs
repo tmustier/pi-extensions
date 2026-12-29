@@ -258,3 +258,35 @@ test("compacted recap context does not restore an omitted original request", () 
 	assert.match(context.broaderContext, /Initial user request:\nUse this surviving task instead\./);
 	assert.doesNotMatch(context.broaderContext, /preserves the user's task framing/);
 });
+
+test("recap context drops empty text blocks and empty user messages", () => {
+	const context = recap([
+		initialEntry,
+		{
+			type: "message",
+			message: { role: "user", content: [{ type: "text", text: "" }], timestamp: 5 },
+		},
+		{
+			type: "message",
+			message: {
+				role: "user",
+				content: [
+					{ type: "text", text: "keep me" },
+					{ type: "text", text: "" },
+				],
+				timestamp: 6,
+			},
+		},
+		{
+			type: "message",
+			message: { role: "assistant", content: [{ type: "text", text: "Done." }], timestamp: 7 },
+		},
+	]);
+
+	assert.deepEqual(
+		context.messages.map((message) => message.role),
+		["user", "user", "assistant"],
+	);
+	assert.equal(context.messages[0].content, initialTask);
+	assert.deepEqual(context.messages[1].content, [{ type: "text", text: "keep me" }]);
+});
